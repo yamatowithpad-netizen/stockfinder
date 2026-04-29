@@ -257,6 +257,15 @@ def build_search_queries(query: str) -> list[str]:
     ]))
 
 
+def network_unavailable_message(error: Exception) -> str:
+    text = str(error)
+    if "unknown url type: https" in text:
+        return "この実行環境はHTTPS通信に対応していません。Renderなどの通常のオンライン環境で実行してください。"
+    if isinstance(error, URLError):
+        return f"外部通信に失敗しました: {error}"
+    return text or error.__class__.__name__
+
+
 def http_get(url: str, *, params: dict[str, Any] | None = None, timeout: int = 8) -> str:
     full_url = url
     if params:
@@ -324,13 +333,17 @@ def clean_company_candidate(name: str) -> str:
     return value.strip()
 
 
+def normalized_stop_words() -> set[str]:
+    return {normalize(word) for word in STOP_WORDS}
+
+
 def is_valid_company_candidate(name: str) -> bool:
     normalized = normalize(name)
     if not normalized:
         return False
     if len(name) < 2 or len(name) > 40:
         return False
-    if normalized in {normalize(word) for word in STOP_WORDS}:
+    if normalized in normalized_stop_words():
         return False
     if re.fullmatch(r"[0-9]+", normalized):
         return False
@@ -339,7 +352,12 @@ def is_valid_company_candidate(name: str) -> bool:
 
 def split_company_series(text: str) -> list[str]:
     parts = re.split(r"[、,/／・]|(?:および)|(?:及び)|(?:ならびに)|(?:と)", text)
-    return [clean_company_candidate(part) for part in parts if is_valid_company_candidate(clean_company_candidate(part))]
+    output: list[str] = []
+    for part in parts:
+        cleaned = clean_company_candidate(part)
+        if is_valid_company_candidate(cleaned):
+            output.append(cleaned)
+    return output
 
 
 def extract_company_like_names(text: str) -> list[str]:
@@ -448,9 +466,25 @@ def dedupe_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(merged.values(), key=lambda item: int(item.get("score", 0)), reverse=True)
 
 
+def error_payload(query: str, error: Exception, include_tests: bool = False) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "ok": False,
+        "query": query,
+        "error": network_unavailable_message(error),
+        "search_queries": build_search_queries(query),
+        "sources": [],
+        "extracted_companies": [],
+        "listed_candidates": [],
+    }
+    if include_tests:
+        payload["tests"] = run_self_tests()
+    return payload
+
+
 def run_self_tests() -> dict[str, bool]:
     sample = "プロジェクトセカイはセガ、Colorful Palette、Craft Eggなどが関係するスマートフォン向けゲームです。"
     extracted = extract_company_like_names(sample)
+    simple_error = error_payload("プロセカ", URLError("unknown url type: https"), include_tests=False)
     return {
         "extracts_sega": "セガ" in extracted,
         "extracts_colorful_palette": "Colorful Palette" in extracted,
@@ -459,6 +493,7 @@ def run_self_tests() -> dict[str, bool]:
         "html_escapes": clean_text("&lt;b&gt;テスト&lt;/b&gt;") == "テスト",
         "splits_newline_sentences": extract_company_like_names("セガが開発しました。\nColorful Paletteが運営しました。") == ["セガ", "Colorful Palette"],
         "network_error_message": "HTTPS通信" in network_unavailable_message(URLError("unknown url type: https")),
+        "error_payload_shape": simple_error.get("ok") is False and "tests" not in simple_error,
     }
 
 
@@ -656,7 +691,7 @@ class StockFinderHandler(BaseHTTPRequestHandler):
             try:
                 self.send_json(search_payload(query))
             except Exception as error:
-                self.send_json(error_payload(query, error), status=500)
+                self.send_json(error_payload(query, error, include_tests=True), status=500)
             return
 
         self.send_json({"ok": False, "error": "not found"}, status=404)
@@ -692,7 +727,7 @@ def run_cli() -> None:
     try:
         payload = search_payload(args.query)
     except Exception as error:
-        payload = error_payload(args.query, error)
+        payload = error_payload(args.query, error, include_tests=True)
 
     with open(args.json, "w", encoding="utf-8") as file:
         json.dump(payload, file, ensure_ascii=False, indent=2)
