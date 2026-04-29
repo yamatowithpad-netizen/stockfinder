@@ -68,7 +68,13 @@ HTML = """
     <p class="small">サービス名 → Web検索 → 会社候補抽出 → Yahoo!ファイナンス検索 → 上場企業候補表示</p>
 
     <div class="card">
-      <input id="query" value="プロセカ" placeholder="例: プロセカ, ポケモン, ユニクロ, PlayStation" />
+      <input id="query" value="プロセカ" placeholder="例: プロセカ, ポケモン, ワンピース, ユニクロ" />
+      <select id="category" style="padding:14px; border-radius:12px; border:1px solid #334155; background:#1e293b; color:white; font-size:16px; margin-left:8px;">
+        <option value="auto">自動</option>
+        <option value="media">漫画・アニメ・ゲーム</option>
+        <option value="fashion">衣料・ブランド</option>
+        <option value="company">企業名そのもの</option>
+      </select>
       <button id="searchButton" onclick="search()">検索</button>
     </div>
 
@@ -104,6 +110,7 @@ function safeUrl(value) {
 
 async function search() {
   const query = document.getElementById('query').value.trim();
+  const category = document.getElementById('category').value;
   const button = document.getElementById('searchButton');
   const status = document.getElementById('status');
   const results = document.getElementById('results');
@@ -115,7 +122,7 @@ async function search() {
   results.innerHTML = '';
 
   try {
-    const res = await fetch(`/api/search?query=${encodeURIComponent(query)}`);
+    const res = await fetch(`/api/search?query=${encodeURIComponent(query)}&category=${encodeURIComponent(category)}`);
     const data = await res.json();
 
     if (!data.ok) {
@@ -246,15 +253,37 @@ def normalize(text: Any) -> str:
     return value
 
 
-def build_search_queries(query: str) -> list[str]:
+def build_search_queries(query: str, category: str = "auto") -> list[str]:
     base = query.strip()
-    return list(dict.fromkeys([
+    common = [
         base,
         f"{base} 公式 会社",
         f"{base} 運営会社",
         f"{base} 開発会社",
         f"{base} Wikipedia",
-    ]))
+    ]
+    media = [
+        f"{base} 漫画 アニメ 公式 会社",
+        f"{base} 作品 出版社 制作会社",
+        f"{base} ゲーム アニメ 運営会社",
+    ]
+    fashion = [
+        f"{base} ブランド 会社",
+        f"{base} 衣料 企業",
+        f"{base} ファッション 会社",
+    ]
+    company = [
+        f"{base} 株価",
+        f"{base} 上場",
+        f"{base} IR",
+    ]
+    if category == "media":
+        return list(dict.fromkeys([*common, *media]))
+    if category == "fashion":
+        return list(dict.fromkeys([*common, *fashion]))
+    if category == "company":
+        return list(dict.fromkeys([base, *company]))
+    return list(dict.fromkeys([*common, *media, *fashion]))
 
 
 def network_unavailable_message(error: Exception) -> str:
@@ -490,14 +519,17 @@ def run_self_tests() -> dict[str, bool]:
         "extracts_colorful_palette": "Colorful Palette" in extracted,
         "normalizes_kabushiki": normalize("株式会社セガ") == normalize("セガ"),
         "builds_queries": "プロセカ 運営会社" in build_search_queries("プロセカ"),
+        "media_queries": "ワンピース 漫画 アニメ 公式 会社" in build_search_queries("ワンピース", "media"),
+        "company_queries": "任天堂 株価" in build_search_queries("任天堂", "company"),
         "html_escapes": clean_text("&lt;b&gt;テスト&lt;/b&gt;") == "テスト",
-        "splits_newline_sentences": extract_company_like_names("セガが開発しました。\nColorful Paletteが運営しました。") == ["セガ", "Colorful Palette"],
+        "splits_newline_sentences": extract_company_like_names("セガが開発しました。
+Colorful Paletteが運営しました。") == ["セガ", "Colorful Palette"],
         "network_error_message": "HTTPS通信" in network_unavailable_message(URLError("unknown url type: https")),
         "error_payload_shape": simple_error.get("ok") is False and "tests" not in simple_error,
     }
 
 
-def score_source(title: str, extract: str, query: str) -> int:
+def score_source(title: str, extract: str, query: str, category: str = "auto") -> int:
     title_norm = normalize(title)
     query_norm = normalize(query)
     text = f"{title} {extract}"
@@ -508,6 +540,16 @@ def score_source(title: str, extract: str, query: str) -> int:
         score += 40
     if "企業" in text or "会社" in text or "開発" in text or "運営" in text:
         score += 30
+    if category in {"media", "auto"}:
+        if any(word in text for word in ["漫画", "アニメ", "ゲーム", "作品", "出版社", "制作", "週刊少年ジャンプ", "集英社", "尾田"]):
+            score += 60
+        if any(word in text for word in ["衣服", "衣料", "ファッション", "通販", "ドレス", "コーデ"]):
+            score -= 40
+    if category == "fashion":
+        if any(word in text for word in ["衣服", "衣料", "ファッション", "ブランド", "通販", "ドレス"]):
+            score += 60
+        if any(word in text for word in ["漫画", "アニメ", "ゲーム", "週刊少年ジャンプ"]):
+            score -= 40
     if "曖昧さ回避" in title or "一覧" in title:
         score -= 50
     return score
@@ -529,12 +571,12 @@ def fetch_one_summary(page: dict[str, Any], search_query: str) -> dict[str, str]
     return summary
 
 
-def fetch_sources(query: str) -> list[dict[str, str]]:
+def fetch_sources(query: str, category: str = "auto") -> list[dict[str, str]]:
     pages_to_fetch: list[tuple[dict[str, Any], str]] = []
     seen_titles: set[str] = set()
 
     with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = {executor.submit(wikipedia_search, search_query): search_query for search_query in build_search_queries(query)}
+        futures = {executor.submit(wikipedia_search, search_query): search_query for search_query in build_search_queries(query, category)}
         for future in as_completed(futures):
             search_query = futures[future]
             try:
@@ -551,13 +593,13 @@ def fetch_sources(query: str) -> list[dict[str, str]]:
 
     sources: list[dict[str, str]] = []
     with ThreadPoolExecutor(max_workers=6) as executor:
-        futures = [executor.submit(fetch_one_summary, page, search_query) for page, search_query in pages_to_fetch[:8]]
+        futures = [executor.submit(fetch_one_summary, page, search_query) for page, search_query in pages_to_fetch[:10]]
         for future in as_completed(futures):
             result = future.result()
             if result:
                 sources.append(result)
 
-    return sorted(sources, key=lambda item: score_source(item.get("title", ""), item.get("extract", ""), query), reverse=True)[:6]
+    return sorted(sources, key=lambda item: score_source(item.get("title", ""), item.get("extract", ""), query, category), reverse=True)[:6]
 
 
 def rank_extracted_companies(names: list[str], all_text: str) -> list[str]:
@@ -571,38 +613,60 @@ def rank_extracted_companies(names: list[str], all_text: str) -> list[str]:
             value += 5
         if len(name) <= 2:
             value -= 10
-        if name in ["セガ", "任天堂", "ソニー", "カプコン", "コナミ"]:
+        if name in ["セガ", "任天堂", "ソニー", "カプコン", "コナミ", "集英社", "東映アニメーション"]:
             value += 25
         return value
 
     return sorted(names, key=score, reverse=True)
 
 
-def search_payload(query: str) -> dict[str, Any]:
-    cache_key = normalize(query)
+def relationship_score(company: str, all_text: str, query: str) -> int:
+    score = 0
+    company_norm = normalize(company)
+    query_norm = normalize(query)
+    text_norm = normalize(all_text)
+    if company_norm and company_norm in text_norm:
+        score += 70
+    if query_norm and query_norm in text_norm:
+        score += 20
+    for word in RELATION_WORDS:
+        if company in all_text and word in all_text:
+            score += 10
+            break
+    return score
+
+
+def search_payload(query: str, category: str = "auto") -> dict[str, Any]:
+    cache_key = f"{normalize(query)}:{category}"
     cached = SEARCH_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < CACHE_TTL_SECONDS:
         return cached[1]
 
-    sources = fetch_sources(query)
+    sources = fetch_sources(query, category)
     all_text = " ".join(f"{source.get('title', '')} {source.get('extract', '')}" for source in sources)
     extracted_from_titles = [hint for source in sources for hint in extract_title_hints(source.get("title", ""), query)]
     extracted_from_text = extract_company_like_names(all_text)
-    extracted = rank_extracted_companies(list(dict.fromkeys([*extracted_from_titles, *extracted_from_text])), all_text)
+    extracted = list(dict.fromkeys([query, *extracted_from_titles, *extracted_from_text]))
+    extracted = rank_extracted_companies([name for name in extracted if is_valid_company_candidate(name)], all_text)
 
     listed_candidates: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=6) as executor:
         futures = {executor.submit(yahoo_finance_search, company): company for company in extracted[:12]}
         for future in as_completed(futures):
+            company = futures[future]
             try:
-                listed_candidates.extend(future.result())
+                for item in future.result():
+                    item["relation_score"] = relationship_score(company, all_text, query)
+                    if category == "company" or item["relation_score"] >= 20 or normalize(company) == normalize(query):
+                        listed_candidates.append(item)
             except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError, ValueError):
                 continue
 
     payload = {
         "ok": True,
         "query": query,
-        "search_queries": build_search_queries(query),
+        "category": category,
+        "search_queries": build_search_queries(query, category),
         "sources": sources[:6],
         "extracted_companies": extracted,
         "listed_candidates": dedupe_candidates(listed_candidates)[:8],
@@ -685,11 +749,14 @@ class StockFinderHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/search":
             params = parse_qs(parsed.query)
             query = params.get("query", [""])[0].strip()
+            category = params.get("category", ["auto"])[0].strip() or "auto"
+            if category not in {"auto", "media", "fashion", "company"}:
+                category = "auto"
             if not query:
                 self.send_json({"ok": False, "error": "query is required"}, status=400)
                 return
             try:
-                self.send_json(search_payload(query))
+                self.send_json(search_payload(query, category))
             except Exception as error:
                 self.send_json(error_payload(query, error, include_tests=True), status=500)
             return
@@ -720,12 +787,13 @@ def run_server() -> None:
 def run_cli() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("query", nargs="?", default="プロセカ")
+    parser.add_argument("--category", default="auto", choices=["auto", "media", "fashion", "company"])
     parser.add_argument("--html", default="stockfinder_report.html")
     parser.add_argument("--json", default="stockfinder_result.json")
     args = parser.parse_args()
 
     try:
-        payload = search_payload(args.query)
+        payload = search_payload(args.query, args.category)
     except Exception as error:
         payload = error_payload(args.query, error, include_tests=True)
 
