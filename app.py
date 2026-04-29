@@ -514,6 +514,7 @@ def run_self_tests() -> dict[str, bool]:
     sample = "プロジェクトセカイはセガ、Colorful Palette、Craft Eggなどが関係するスマートフォン向けゲームです。"
     extracted = extract_company_like_names(sample)
     simple_error = error_payload("プロセカ", URLError("unknown url type: https"), include_tests=False)
+    newline_sample = "セガが開発しました。\nColorful Paletteが運営しました。"
     return {
         "extracts_sega": "セガ" in extracted,
         "extracts_colorful_palette": "Colorful Palette" in extracted,
@@ -522,8 +523,7 @@ def run_self_tests() -> dict[str, bool]:
         "media_queries": "ワンピース 漫画 アニメ 公式 会社" in build_search_queries("ワンピース", "media"),
         "company_queries": "任天堂 株価" in build_search_queries("任天堂", "company"),
         "html_escapes": clean_text("&lt;b&gt;テスト&lt;/b&gt;") == "テスト",
-        "splits_newline_sentences": extract_company_like_names("セガが開発しました。
-Colorful Paletteが運営しました。") == ["セガ", "Colorful Palette"],
+        "splits_newline_sentences": extract_company_like_names(newline_sample) == ["セガ", "Colorful Palette"],
         "network_error_message": "HTTPS通信" in network_unavailable_message(URLError("unknown url type: https")),
         "error_payload_shape": simple_error.get("ok") is False and "tests" not in simple_error,
     }
@@ -776,6 +776,21 @@ class StockFinderHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         return
+
+
+def error_payload(query: str, error: Exception, include_tests: bool = False) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "ok": False,
+        "query": query,
+        "error": network_unavailable_message(error),
+        "search_queries": build_search_queries(query),
+        "sources": [],
+        "extracted_companies": [],
+        "listed_candidates": [],
+    }
+    if include_tests:
+        payload["tests"] = run_self_tests()
+    return payload
 
 
 def run_server() -> None:
