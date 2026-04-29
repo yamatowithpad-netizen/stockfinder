@@ -143,6 +143,8 @@ async function search() {
           <h2 class="ok">${escapeHtml(item.name)}</h2>
           <p>証券コード: <b>${escapeHtml(item.ticker)}</b></p>
           <p>市場: ${escapeHtml(item.market || '不明')}</p>
+          <p>信頼度: <b>${escapeHtml(item.confidence_label || '未判定')}</b></p>
+          <p class="small">関係スコア: ${escapeHtml(item.relation_score ?? 0)} / 銘柄スコア: ${escapeHtml(item.score ?? 0)}</p>
           <p class="small">根拠: ${escapeHtml(item.reason)}</p>
           <p><a href="${safeUrl(item.yahoo_url)}" target="_blank" rel="noreferrer">Yahoo!ファイナンスで見る</a></p>
         </div>
@@ -483,16 +485,30 @@ def dedupe_finance_candidates(candidates: list[FinanceCandidate]) -> list[Financ
     return sorted(merged.values(), key=lambda item: item.score, reverse=True)
 
 
+def confidence_label(item: dict[str, Any]) -> str:
+    relation = int(item.get("relation_score", 0) or 0)
+    score = int(item.get("score", 0) or 0)
+    total = relation + score
+    if total >= 150:
+        return "高"
+    if total >= 90:
+        return "中"
+    return "低"
+
+
 def dedupe_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     merged: dict[str, dict[str, Any]] = {}
     for item in candidates:
         ticker = item.get("ticker")
         if not ticker:
             continue
+        item["confidence_label"] = confidence_label(item)
         existing = merged.get(ticker)
-        if existing is None or int(item.get("score", 0)) > int(existing.get("score", 0)):
+        current_total = int(item.get("score", 0) or 0) + int(item.get("relation_score", 0) or 0)
+        existing_total = int(existing.get("score", 0) or 0) + int(existing.get("relation_score", 0) or 0) if existing else -1
+        if existing is None or current_total > existing_total:
             merged[ticker] = item
-    return sorted(merged.values(), key=lambda item: int(item.get("score", 0)), reverse=True)
+    return sorted(merged.values(), key=lambda item: int(item.get("score", 0) or 0) + int(item.get("relation_score", 0) or 0), reverse=True)
 
 
 def error_payload(query: str, error: Exception, include_tests: bool = False) -> dict[str, Any]:
@@ -526,6 +542,7 @@ def run_self_tests() -> dict[str, bool]:
         "splits_newline_sentences": extract_company_like_names(newline_sample) == ["セガ", "Colorful Palette"],
         "network_error_message": "HTTPS通信" in network_unavailable_message(URLError("unknown url type: https")),
         "error_payload_shape": simple_error.get("ok") is False and "tests" not in simple_error,
+        "confidence_high": confidence_label({"score": 90, "relation_score": 70}) == "高",
     }
 
 
@@ -657,6 +674,8 @@ def search_payload(query: str, category: str = "auto") -> dict[str, Any]:
             try:
                 for item in future.result():
                     item["relation_score"] = relationship_score(company, all_text, query)
+                    item["matched_company"] = company
+                    item["confidence_label"] = confidence_label(item)
                     if category == "company" or item["relation_score"] >= 20 or normalize(company) == normalize(query):
                         listed_candidates.append(item)
             except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError, ValueError):
@@ -688,6 +707,8 @@ def render_report(payload: dict[str, Any]) -> str:
           <h2 class="ok">{escape_html(item.get('name'))}</h2>
           <p>証券コード: <b>{escape_html(item.get('ticker'))}</b></p>
           <p>市場: {escape_html(item.get('market', '不明'))}</p>
+          <p>信頼度: <b>{escape_html(item.get('confidence_label', '未判定'))}</b></p>
+          <p class="small">関係スコア: {escape_html(item.get('relation_score', 0))} / 銘柄スコア: {escape_html(item.get('score', 0))}</p>
           <p class="small">根拠: {escape_html(item.get('reason'))}</p>
           <p><a href="{escape_html(item.get('yahoo_url'))}" target="_blank" rel="noreferrer">Yahoo!ファイナンスで見る</a></p>
         </div>
