@@ -5,6 +5,8 @@ import html
 import json
 import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -19,6 +21,10 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
     "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
 }
+
+CACHE_TTL_SECONDS = 60 * 30
+HTTP_CACHE: dict[str, tuple[float, str]] = {}
+SEARCH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 RELATION_WORDS = [
     "共同開発", "開発・運営", "開発", "販売", "発売", "運営", "提供", "製造", "展開", "配信", "制作", "管理", "企画", "発行", "関係"
@@ -244,35 +250,28 @@ def build_search_queries(query: str) -> list[str]:
     base = query.strip()
     return list(dict.fromkeys([
         base,
-        f"{base} 企業",
+        f"{base} 公式 会社",
         f"{base} 運営会社",
         f"{base} 開発会社",
-        f"{base} 販売会社",
-        f"{base} 制作会社",
-        f"{base} パブリッシャー",
-        f"{base} 公式 会社",
         f"{base} Wikipedia",
-        f"{base} 上場企業",
     ]))
 
 
-def network_unavailable_message(error: Exception) -> str:
-    text = str(error)
-    if "unknown url type: https" in text:
-        return "この実行環境はHTTPS通信に対応していません。Renderなどの通常のオンライン環境で実行してください。"
-    if isinstance(error, URLError):
-        return f"外部通信に失敗しました: {error}"
-    return str(error)
-
-
-def http_get(url: str, *, params: dict[str, Any] | None = None, timeout: int = 12) -> str:
+def http_get(url: str, *, params: dict[str, Any] | None = None, timeout: int = 8) -> str:
     full_url = url
     if params:
         full_url = f"{url}?{urlencode(params)}"
+
+    cached = HTTP_CACHE.get(full_url)
+    if cached and time.time() - cached[0] < CACHE_TTL_SECONDS:
+        return cached[1]
+
     request = Request(full_url, headers=HEADERS)
     with urlopen(request, timeout=timeout) as response:
         charset = response.headers.get_content_charset() or "utf-8"
-        return response.read().decode(charset, errors="replace")
+        body = response.read().decode(charset, errors="replace")
+        HTTP_CACHE[full_url] = (time.time(), body)
+        return body
 
 
 def wikipedia_search(search_query: str) -> list[dict[str, Any]]:
@@ -379,11 +378,22 @@ def extract_company_like_names(text: str) -> list[str]:
     return list(dict.fromkeys(candidates))
 
 
+def score_finance_candidate(candidate: FinanceCandidate, company_name: str) -> int:
+    score = candidate.score
+    ticker = candidate.ticker
+    if ticker.endswith(".T"):
+        score += 20
+    if re.fullmatch(r"[0-9]{4}[.]T", ticker):
+        score += 20
+    if normalize(company_name) in normalize(candidate.name) or normalize(candidate.name) in normalize(company_name):
+        score += 20
+    return score
+
+
 def yahoo_finance_search(company_name: str) -> list[dict[str, Any]]:
     search_terms = list(dict.fromkeys([
         company_name,
         f"{company_name} 株価",
-        f"{company_name} 上場",
     ]))
     candidates: list[FinanceCandidate] = []
 
@@ -413,7 +423,8 @@ def yahoo_finance_search(company_name: str) -> list[dict[str, Any]]:
                 score=60,
             ))
 
-    return [asdict(candidate) for candidate in dedupe_finance_candidates(candidates)[:5]]
+    ranked = sorted(dedupe_finance_candidates(candidates), key=lambda item: score_finance_candidate(item, company_name), reverse=True)
+    return [asdict(candidate) for candidate in ranked[:3]]
 
 
 def dedupe_finance_candidates(candidates: list[FinanceCandidate]) -> list[FinanceCandidate]:
@@ -451,71 +462,119 @@ def run_self_tests() -> dict[str, bool]:
     }
 
 
+def score_source(title: str, extract: str, query: str) -> int:
+    title_norm = normalize(title)
+    query_norm = normalize(query)
+    text = f"{title} {extract}"
+    score = 0
+    if query_norm and query_norm in title_norm:
+        score += 100
+    if any(word in text for word in RELATION_WORDS):
+        score += 40
+    if "企業" in text or "会社" in text or "開発" in text or "運営" in text:
+        score += 30
+    if "曖昧さ回避" in title or "一覧" in title:
+        score -= 50
+    return score
+
+
+def fetch_one_summary(page: dict[str, Any], search_query: str) -> dict[str, str] | None:
+    title = str(page.get("title", ""))
+    if not title:
+        return None
+    try:
+        summary = wikipedia_summary(title)
+    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
+        summary = {
+            "title": title,
+            "extract": clean_text(page.get("snippet", "")),
+            "url": f"https://ja.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='')}",
+        }
+    summary["search_query"] = search_query
+    return summary
+
+
 def fetch_sources(query: str) -> list[dict[str, str]]:
-    sources: list[dict[str, str]] = []
+    pages_to_fetch: list[tuple[dict[str, Any], str]] = []
     seen_titles: set[str] = set()
 
-    for search_query in build_search_queries(query):
-        for page in wikipedia_search(search_query):
-            title = str(page.get("title", ""))
-            title_key = normalize(title)
-            if not title or title_key in seen_titles:
-                continue
-            seen_titles.add(title_key)
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = {executor.submit(wikipedia_search, search_query): search_query for search_query in build_search_queries(query)}
+        for future in as_completed(futures):
+            search_query = futures[future]
             try:
-                summary = wikipedia_summary(title)
-            except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as error:
-                if "unknown url type: https" in str(error):
-                    raise error
-                summary = {
-                    "title": title,
-                    "extract": clean_text(page.get("snippet", "")),
-                    "url": f"https://ja.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='')}",
-                }
-            summary["search_query"] = search_query
-            sources.append(summary)
+                pages = future.result()
+            except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
+                continue
+            for page in pages[:3]:
+                title = str(page.get("title", ""))
+                title_key = normalize(title)
+                if not title or title_key in seen_titles:
+                    continue
+                seen_titles.add(title_key)
+                pages_to_fetch.append((page, search_query))
 
-    return sources
+    sources: list[dict[str, str]] = []
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        futures = [executor.submit(fetch_one_summary, page, search_query) for page, search_query in pages_to_fetch[:8]]
+        for future in as_completed(futures):
+            result = future.result()
+            if result:
+                sources.append(result)
+
+    return sorted(sources, key=lambda item: score_source(item.get("title", ""), item.get("extract", ""), query), reverse=True)[:6]
+
+
+def rank_extracted_companies(names: list[str], all_text: str) -> list[str]:
+    def score(name: str) -> int:
+        value = 0
+        if name in all_text:
+            value += all_text.count(name) * 20
+        if any(keyword in name for keyword in ["株式会社", "グループ", "ホールディングス"]):
+            value += 20
+        if re.search(r"[A-Za-z]", name):
+            value += 5
+        if len(name) <= 2:
+            value -= 10
+        if name in ["セガ", "任天堂", "ソニー", "カプコン", "コナミ"]:
+            value += 25
+        return value
+
+    return sorted(names, key=score, reverse=True)
 
 
 def search_payload(query: str) -> dict[str, Any]:
+    cache_key = normalize(query)
+    cached = SEARCH_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < CACHE_TTL_SECONDS:
+        return cached[1]
+
     sources = fetch_sources(query)
     all_text = " ".join(f"{source.get('title', '')} {source.get('extract', '')}" for source in sources)
     extracted_from_titles = [hint for source in sources for hint in extract_title_hints(source.get("title", ""), query)]
     extracted_from_text = extract_company_like_names(all_text)
-    extracted = list(dict.fromkeys([*extracted_from_titles, *extracted_from_text]))
+    extracted = rank_extracted_companies(list(dict.fromkeys([*extracted_from_titles, *extracted_from_text])), all_text)
 
     listed_candidates: list[dict[str, Any]] = []
-    for company in extracted[:25]:
-        try:
-            listed_candidates.extend(yahoo_finance_search(company))
-        except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError, ValueError) as error:
-            if "unknown url type: https" in str(error):
-                raise error
-            continue
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        futures = {executor.submit(yahoo_finance_search, company): company for company in extracted[:12]}
+        for future in as_completed(futures):
+            try:
+                listed_candidates.extend(future.result())
+            except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError, ValueError):
+                continue
 
-    return {
+    payload = {
         "ok": True,
         "query": query,
         "search_queries": build_search_queries(query),
-        "sources": sources[:10],
+        "sources": sources[:6],
         "extracted_companies": extracted,
-        "listed_candidates": dedupe_candidates(listed_candidates),
+        "listed_candidates": dedupe_candidates(listed_candidates)[:8],
         "tests": run_self_tests(),
     }
-
-
-def error_payload(query: str, error: Exception) -> dict[str, Any]:
-    return {
-        "ok": False,
-        "query": query,
-        "error": network_unavailable_message(error),
-        "search_queries": build_search_queries(query),
-        "sources": [],
-        "extracted_companies": [],
-        "listed_candidates": [],
-        "tests": run_self_tests(),
-    }
+    SEARCH_CACHE[cache_key] = (time.time(), payload)
+    return payload
 
 
 def render_report(payload: dict[str, Any]) -> str:
